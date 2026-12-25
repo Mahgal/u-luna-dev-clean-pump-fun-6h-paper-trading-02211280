@@ -119,12 +119,19 @@ class CleanMomentum:
 
     def inflow_proven(self, mint, slot, reserve_now):
         baseline = None
+        baseline_slot = None
         for sample_slot, sample_reserve in self.samples.get(mint, []):
             if sample_slot <= slot - self.growth_window + 150:
                 baseline = sample_reserve
+                baseline_slot = sample_slot
             else:
                 break
         if not baseline:
+            return False
+        # A baseline far older than the window proves growth over
+        # however long the coin went unseen, not over ~6 minutes;
+        # a quiet coin reappearing must not pass as fresh inflow.
+        if baseline_slot < slot - self.growth_window - 300:
             return False
         return reserve_now * 100 >= baseline * self.growth_pct
 
@@ -160,10 +167,15 @@ class CleanMomentum:
                 self.exiting.add(mint)
         return orders
 
-    def entries(self, state, batch, room):
-        if room <= 0:
+    def entries(self, state, batch, room, order_budget=None):
+        # order_budget is what remains of the per-batch order cap
+        # after exits. Without it, __call__ truncating the combined
+        # list would drop buys already marked traded, burning those
+        # mints for the rest of the replay without ever ordering.
+        if order_budget is None:
+            order_budget = state.hello["caps"]["max_orders_per_batch"]
+        if room <= 0 or order_budget <= 0:
             return []
-        caps = state.hello["caps"]
         tx = state.tx_fee_lamports()
         free = state.free_cash_lamports()
         ranked = []
@@ -195,7 +207,7 @@ class CleanMomentum:
         ranked.sort(key=lambda item: (-item[0], item[1]))
         orders = []
         for _reserve, mint in ranked:
-            if len(orders) >= room or len(orders) >= caps["max_orders_per_batch"]:
+            if len(orders) >= room or len(orders) >= order_budget:
                 break
             amount = min(self.stake, state.max_buy_lamports(mint))
             if amount < self.min_stake or free < amount + tx:
@@ -215,7 +227,8 @@ class CleanMomentum:
         orders = self.exits(state)
         caps = state.hello["caps"]
         room = caps["max_open_positions"] - state.committed_position_count()
-        orders.extend(self.entries(state, batch, room))
+        budget = caps["max_orders_per_batch"] - len(orders)
+        orders.extend(self.entries(state, batch, room, budget))
         return orders[: caps["max_orders_per_batch"]]
 
 
@@ -227,6 +240,34 @@ def selftest():
     assert bot.inflow_proven("probe", 900, 51 * SOL // 10)      # +27.5%
     assert not bot.inflow_proven("probe", 900, 46 * SOL // 10)  # +15%
     assert not bot.inflow_proven("ghost", 900, 9 * SOL)
+    # Stale baseline: +125% since slot 0 is not 6-minute inflow.
+    assert not bot.inflow_proven("probe", 5000, 9 * SOL)
+
+    # Order-budget regression: with one slot left after exits, only
+    # one of two qualifying mints is ordered, and the other is not
+    # marked traded, so it can still be bought on a later batch.
+    import types
+
+    def curve():
+        return types.SimpleNamespace(
+            complete=False, real_quote_reserves=10 * SOL, trades=20,
+            created_slot=0, virtual_quote_reserves=150,
+            virtual_token_reserves=10**12)
+
+    bot2 = CleanMomentum()
+    for mint in ("m1", "m2"):
+        bot2.samples[mint] = [(0, 4 * SOL)]
+        bot2.first_price[mint] = 100
+    state = types.SimpleNamespace(
+        slot=900, positions={}, curves={"m1": curve(), "m2": curve()},
+        hello={"caps": {"max_orders_per_batch": 5}},
+        tx_fee_lamports=lambda: 0,
+        free_cash_lamports=lambda: 10 * SOL,
+        max_buy_lamports=lambda mint: SOL)
+    batch = {"events": [{"mint": "m1"}, {"mint": "m2"}]}
+    orders = bot2.entries(state, batch, room=5, order_budget=1)
+    assert len(orders) == 1 and len(bot2.traded) == 1, orders
+    assert bot2.entries(state, batch, room=5, order_budget=0) == []
     print("selftest ok")
 
 
